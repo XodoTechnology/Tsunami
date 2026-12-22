@@ -9,8 +9,10 @@ bind_ipv6 = "[::]:6881"
 # Kernel socket receive buffer per UDP socket (0 = OS default ~200KB).
 # For high pps set 16-64MiB. Linux doubles the value you set.
 socket_recv_buffer = 16777216
-# io_uring entries per worker = RX provided buffers (2KiB each) + TX pool
-# (~4KiB each). 4096 -> ~8MiB RX + ~17MiB TX per worker.
+# io_uring SQ entries per worker — drives the TX send pool (~2KiB buffers,
+# allocated lazily, capped at 8192 entries ≈ 16MiB). The RX provided-buffer
+# ring is sized independently: ring_size clamped to 512-1024 entries
+# (~1-2MiB). 4096 -> up to ~8MiB TX per worker.
 ring_size = 4096
 # Worker threads; 0 = number of online CPUs. One io_uring each.
 socket_workers = 0
@@ -72,6 +74,18 @@ max_request_bytes = 16384
 # tracked torrents (BEP-12 "full scrape", same format opentracker uses).
 # HTTP only — UDP scrape is per-hash-list by design (see DEPLOYMENT.md).
 full_scrape = false
+# Optional IP/CIDR allowlist for full scrape — exact IPs or CIDRs like
+# admin_allowlist. Only applies when full_scrape = true and the request has
+# no info_hash params; per-hash scrapes stay public for everyone.
+# Empty = anyone may full scrape; non-empty = others get 403. The client IP
+# is the effective request IP (forwarded header when proxy_ip_header is
+# set). Restrict this if you enable full_scrape — it walks every torrent
+# and every peer per request.
+#full_scrape_allowlist = ["203.0.113.10", "198.51.100.0/24"]
+# Minimum seconds between full scrapes per client IP (0 = unlimited).
+# Only applies to no-info_hash scrapes; normal per-hash scrapes are
+# unaffected. Set e.g. 300-3600 when serving indexers off full scrape.
+full_scrape_min_interval_secs = 0
 # Header carrying the real client IP when behind a reverse proxy / LB you
 # control, e.g. "X-Forwarded-For" or "X-Real-IP". Empty = use TCP peer addr.
 # ONLY set this when the proxy always overwrites the header, else clients
@@ -100,6 +114,19 @@ mask_peer_ips = true
 # (0 = unlimited). Legit clients send ~1 announce per interval; this only
 # trips on abusive floods.
 websocket_msgs_per_sec = 50
+# Max concurrent HTTP connections across all http.threads workers; each
+# accepted conn runs on its own thread. Over-limit conns get 503 and count
+# as `blocked` in stats. Upgraded WebSocket sessions hold their slot until
+# they close. 0 = unlimited.
+max_connections = 256
+# Max concurrent connections per TCP source IP (real peer, not the
+# forwarded header). Stops a single host from eating the whole budget.
+# 0 = unlimited.
+max_connections_per_ip = 32
+# Total seconds a connection may stay open (headers + body + response).
+# Cuts off slowloris-style dribble attacks that stay under the per-read
+# timeout forever. 0 = no total deadline.
+conn_timeout_secs = 30
 
 [cleaning]
 # Seconds between peer-expiry passes

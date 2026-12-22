@@ -407,6 +407,9 @@ const INLINE_CAP: usize = 2;
 /// Swarms up to this size use linear scan over contiguous slots instead of
 /// allocating a `HashTable<u32>` index (8 slots = 96B = 1.5 cache lines).
 const INDEX_THRESHOLD: usize = 8;
+/// Upper bound for snapshot-restore pre-allocation per torrent. Real
+/// swarms are far smaller; larger restores just grow dynamically.
+const MAX_SNAPSHOT_RESERVE: usize = 1 << 16;
 
 enum PeerVec<S: Slot> {
     Inline {
@@ -1008,9 +1011,6 @@ pub struct FamilyStore<S: Slot> {
     store_peer_id: bool,
     /// Per-shard stats slots, parallel to `shards`.
     shard_stats: Vec<ShardStats>,
-    /// Global counters for this family.
-    pub announces: AtomicU64,
-    pub scrapes: AtomicU64,
     /// Live torrent count (incremented on create, decremented on clean-remove).
     pub torrents_live: AtomicU64,
     /// Cumulative torrents ever created.
@@ -1018,7 +1018,6 @@ pub struct FamilyStore<S: Slot> {
     /// Live peer accounting: added - removed == current peer count.
     pub peers_added: AtomicU64,
     pub peers_removed: AtomicU64,
-    pub errors: AtomicU64,
 }
 
 impl<S: Slot> FamilyStore<S> {
@@ -1031,13 +1030,10 @@ impl<S: Slot> FamilyStore<S> {
                 .collect(),
             store_peer_id,
             shard_stats: (0..n).map(|_| ShardStats::default()).collect(),
-            announces: AtomicU64::new(0),
-            scrapes: AtomicU64::new(0),
             torrents_live: AtomicU64::new(0),
             torrents_created: AtomicU64::new(0),
             peers_added: AtomicU64::new(0),
             peers_removed: AtomicU64::new(0),
-            errors: AtomicU64::new(0),
         }
     }
 
@@ -1373,8 +1369,11 @@ impl<S: Slot> FamilyStore<S> {
             }
         };
         let mut swarm = lock.write();
-        // Pre-size for the incoming peer_count so inserts don't rehash.
-        swarm.reserve_restore(count);
+        // Pre-size for the incoming peer_count so inserts don't rehash —
+        // capped so a corrupt count field can't trigger a giant allocation.
+        // The read loop below is bounded by the file itself (each record
+        // needs ip_len+7 bytes, so a bogus count hits EOF quickly).
+        swarm.reserve_restore(count.min(MAX_SNAPSHOT_RESERVE));
         let mut peers_added = 0u64;
         let mut ipbuf = [0u8; 16];
         for _ in 0..count {

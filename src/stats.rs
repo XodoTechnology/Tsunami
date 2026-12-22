@@ -62,6 +62,12 @@ impl ProtoStats {
 
 /// Striping for client stats to reduce lock contention.
 const CLIENT_STRIPES: usize = 256;
+/// Max distinct client keys per stripe. Bounds memory against peer_ids
+/// crafted to mint unlimited stat keys (~256 * cap entries worst case).
+const CLIENT_STRIPE_CAP: usize = 2048;
+/// Sampler ticks between counter decays (~5 min at the 1s sample cadence).
+/// Halving drops one-shot/attack keys so the cap keeps admitting new ones.
+const CLIENT_DECAY_SAMPLES: u64 = 300;
 
 /// BEP 20 client signature = first 8 bytes of peer_id.
 pub type ClientKey = [u8; 8];
@@ -70,6 +76,7 @@ pub struct ClientStats {
     stripes: Vec<parking_lot::Mutex<hashbrown::HashMap<ClientKey, u64>>>,
     /// peer_id prefixes excluded from stats (e.g. loadgen's "-TS").
     ignore: std::sync::OnceLock<Vec<Vec<u8>>>,
+    decay_ctr: AtomicU64,
 }
 
 impl ClientStats {
@@ -79,6 +86,7 @@ impl ClientStats {
                 .map(|_| parking_lot::Mutex::new(hashbrown::HashMap::new()))
                 .collect(),
             ignore: std::sync::OnceLock::new(),
+            decay_ctr: AtomicU64::new(0),
         }
     }
 
@@ -107,7 +115,30 @@ impl ClientStats {
         let h = u64::from_ne_bytes(key).wrapping_mul(0x9E3779B97F4A7C15);
         let stripe = ((h >> 56) as usize) & (CLIENT_STRIPES - 1);
         let mut m = self.stripes[stripe].lock();
-        *m.entry(key).or_insert(0) += count;
+        if let Some(v) = m.get_mut(&key) {
+            *v += count;
+        } else if m.len() < CLIENT_STRIPE_CAP {
+            // New keys are only admitted below the cap; when a stripe is
+            // full, periodic decay reclaims one-shot/attack entries.
+            m.insert(key, count);
+        }
+    }
+
+    /// Halve every counter and drop zeros. Runs every CLIENT_DECAY_SAMPLES
+    /// sampler ticks: keeps "top clients" a recent-activity view and
+    /// reclaims entries minted by one-shot/attack peer_ids.
+    fn maybe_decay(&self) {
+        if self.decay_ctr.fetch_add(1, Ordering::Relaxed) + 1 < CLIENT_DECAY_SAMPLES {
+            return;
+        }
+        self.decay_ctr.store(0, Ordering::Relaxed);
+        for stripe in &self.stripes {
+            let mut m = stripe.lock();
+            m.retain(|_, v| {
+                *v /= 2;
+                *v > 0
+            });
+        }
     }
 
     /// Record an announce for a peer client, keyed by the 8-byte client
@@ -127,7 +158,14 @@ impl ClientStats {
         let mut all: Vec<(ClientKey, u64)> = Vec::new();
         for stripe in &self.stripes {
             let m = stripe.lock();
-            all.extend(m.iter().map(|(&k, &v)| (k, v)));
+            // Reduce each stripe to its top-n before merging so a flooded
+            // stripe can't force a full sort of every key.
+            let mut v: Vec<(ClientKey, u64)> = m.iter().map(|(&k, &v)| (k, v)).collect();
+            if v.len() > n {
+                v.select_nth_unstable_by(n, |a, b| b.1.cmp(&a.1));
+                v.truncate(n);
+            }
+            all.extend(v);
         }
         all.sort_unstable_by(|a, b| b.1.cmp(&a.1));
         all.truncate(n);
@@ -328,6 +366,7 @@ impl Stats {
             swarm_bytes: gauges.swarm_bytes,
             cpu_percent_x10: gauges.cpu_percent_x10,
         };
+        self.client_stats.maybe_decay();
         let mut q = self.rate_samples.lock().unwrap();
         q.push_back(sample);
         // Evict samples older than the ring horizon (and enforce a hard cap).
@@ -839,11 +878,7 @@ impl Stats {
         s.push_str(&format!("tsunami_memory_swarm_bytes {swarm_bytes}\n"));
         s.push_str("# HELP tsunami_cpu_percent CPU utilisation percent\n# TYPE tsunami_cpu_percent gauge\n");
         s.push_str(&format!("tsunami_cpu_percent {}\n", self.cpu_percent_x10.load(Ordering::Relaxed) as f64 / 10.0));
-        for (name, p, family) in [
-            ("udp_ipv4", &self.udp_ipv4, "4"),
-            ("udp_ipv6", &self.udp_ipv6, "6"),
-        ] {
-            let _ = name;
+        for (p, family) in [(&self.udp_ipv4, "4"), (&self.udp_ipv6, "6")] {
             proto_prom(&mut s, "udp", family, p);
         }
         proto_prom(&mut s, "http", "", &self.http);

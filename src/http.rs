@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -38,6 +38,14 @@ pub fn run_http(
         config.protocol.max_connection_age,
         &config.protocol.conn_key_path,
     ));
+    let limiter = Arc::new(ConnLimiter::new(
+        config.http.max_connections,
+        config.http.max_connections_per_ip,
+    ));
+    let auth_limiter = Arc::new(AuthFailLimiter::new());
+    let scrape_limiter = Arc::new(FullScrapeLimiter::new(
+        config.http.full_scrape_min_interval_secs,
+    ));
     let mut handles = Vec::new();
     for i in 0..threads {
         let store = store.clone();
@@ -45,11 +53,14 @@ pub fn run_http(
         let access_list = access_list.clone();
         let config = config.clone();
         let validator = validator.clone();
+        let limiter = limiter.clone();
+        let auth_limiter = auth_limiter.clone();
+        let scrape_limiter = scrape_limiter.clone();
         handles.push(
             std::thread::Builder::new()
                 .name(format!("http-{i:02}"))
                 .spawn(move || {
-                    if let Err(e) = http_thread(config, store, stats, access_list, max_req, validator) {
+                    if let Err(e) = http_thread(config, store, stats, access_list, max_req, validator, limiter, auth_limiter, scrape_limiter) {
                         log::error!("http thread {i} died: {e:#}");
                     }
                 })
@@ -68,6 +79,185 @@ fn create_listener(bind: SocketAddr) -> anyhow::Result<TcpListener> {
     Ok(sock.into())
 }
 
+/// Shared cap on concurrent HTTP connections: a global limit plus a
+/// per-source-IP limit. Accept threads call [`ConnLimiter::try_acquire`]
+/// and hand the returned [`ConnPermit`] to the connection's handler thread
+/// (or the WebSocket session thread after upgrade); the slot is released
+/// when the permit drops.
+pub(crate) struct ConnLimiter {
+    max_total: usize,
+    max_per_ip: usize,
+    state: parking_lot::Mutex<ConnLimiterState>,
+}
+
+#[derive(Default)]
+struct ConnLimiterState {
+    total: usize,
+    per_ip: hashbrown::HashMap<IpAddr, usize>,
+}
+
+/// RAII slot in a [`ConnLimiter`]; releases on drop.
+pub(crate) struct ConnPermit {
+    limiter: Arc<ConnLimiter>,
+    ip: IpAddr,
+}
+
+impl ConnLimiter {
+    fn new(max_total: usize, max_per_ip: usize) -> Self {
+        Self {
+            max_total,
+            max_per_ip,
+            state: parking_lot::Mutex::new(ConnLimiterState::default()),
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnPermit> {
+        let mut st = self.state.lock();
+        let ip_count = st.per_ip.get(&ip).copied().unwrap_or(0);
+        if (self.max_per_ip > 0 && ip_count >= self.max_per_ip)
+            || (self.max_total > 0 && st.total >= self.max_total)
+        {
+            return None;
+        }
+        st.per_ip.insert(ip, ip_count + 1);
+        st.total += 1;
+        Some(ConnPermit {
+            limiter: self.clone(),
+            ip,
+        })
+    }
+}
+
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        let mut st = self.limiter.state.lock();
+        st.total = st.total.saturating_sub(1);
+        let remove = match st.per_ip.get_mut(&self.ip) {
+            Some(c) => {
+                *c = c.saturating_sub(1);
+                *c == 0
+            }
+            None => false,
+        };
+        if remove {
+            st.per_ip.remove(&self.ip);
+        }
+    }
+}
+
+/// Per-IP throttle on failed admin Basic-auth attempts — blunts online
+/// password guessing. Only *presented* credentials count (a bare 401
+/// teaches an attacker nothing), successes clear the entry, and a ban
+/// expires so legit users behind rotating NATs recover.
+pub(crate) struct AuthFailLimiter {
+    inner: parking_lot::Mutex<hashbrown::HashMap<IpAddr, AuthFail>>,
+}
+
+struct AuthFail {
+    fails: u32,
+    window_start: Instant,
+    banned_until: Option<Instant>,
+}
+
+const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(60);
+const AUTH_FAIL_MAX: u32 = 10;
+const AUTH_FAIL_BAN: Duration = Duration::from_secs(300);
+const AUTH_FAIL_MAX_ENTRIES: usize = 4096;
+
+impl AuthFailLimiter {
+    fn new() -> Self {
+        Self {
+            inner: parking_lot::Mutex::new(hashbrown::HashMap::new()),
+        }
+    }
+
+    /// True while `ip` is banned from admin auth.
+    fn is_banned(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let mut m = self.inner.lock();
+        // Opportunistic eviction so the map can't grow without bound.
+        if m.len() > AUTH_FAIL_MAX_ENTRIES {
+            m.retain(|_, e| {
+                e.banned_until.is_some_and(|b| b > now)
+                    || now.duration_since(e.window_start) < AUTH_FAIL_WINDOW
+            });
+        }
+        m.get(&ip)
+            .and_then(|e| e.banned_until)
+            .is_some_and(|b| b > now)
+    }
+
+    /// Record an auth outcome. `attempted` = a Basic credential was
+    /// actually presented (missing headers are not guesses).
+    fn record(&self, ip: IpAddr, ok: bool, attempted: bool) {
+        if !attempted {
+            return;
+        }
+        let mut m = self.inner.lock();
+        if ok {
+            m.remove(&ip);
+            return;
+        }
+        let now = Instant::now();
+        let e = m.entry(ip).or_insert(AuthFail {
+            fails: 0,
+            window_start: now,
+            banned_until: None,
+        });
+        if now.duration_since(e.window_start) > AUTH_FAIL_WINDOW {
+            e.fails = 0;
+            e.window_start = now;
+            e.banned_until = None;
+        }
+        e.fails += 1;
+        if e.fails >= AUTH_FAIL_MAX {
+            e.banned_until = Some(now + AUTH_FAIL_BAN);
+            log::warn!("admin auth: {ip} banned for {}s after {} failed attempts", AUTH_FAIL_BAN.as_secs(), e.fails);
+        }
+    }
+}
+
+/// Minimum-interval limiter for full scrapes, keyed by client IP. A full
+/// scrape walks every torrent and every peer, so even allowlisted clients
+/// get at most one per `min_interval` — a buggy or malicious indexer can't
+/// turn the endpoint into a sustained CPU burn.
+pub(crate) struct FullScrapeLimiter {
+    min_interval: Duration,
+    inner: parking_lot::Mutex<hashbrown::HashMap<IpAddr, Instant>>,
+}
+
+const FULL_SCRAPE_MAX_ENTRIES: usize = 4096;
+
+impl FullScrapeLimiter {
+    fn new(min_interval_secs: u64) -> Self {
+        Self {
+            min_interval: Duration::from_secs(min_interval_secs),
+            inner: parking_lot::Mutex::new(hashbrown::HashMap::new()),
+        }
+    }
+
+    /// Record a full-scrape attempt; false when `ip` scraped too recently.
+    /// A zero interval disables the limiter entirely.
+    fn allow(&self, ip: IpAddr) -> bool {
+        if self.min_interval.is_zero() {
+            return true;
+        }
+        let mut m = self.inner.lock();
+        let now = Instant::now();
+        // Bound the map: entries older than the interval are dead weight.
+        if m.len() > FULL_SCRAPE_MAX_ENTRIES {
+            m.retain(|_, t| now.duration_since(*t) < self.min_interval);
+        }
+        match m.get(&ip) {
+            Some(&t) if now.duration_since(t) < self.min_interval => false,
+            _ => {
+                m.insert(ip, now);
+                true
+            }
+        }
+    }
+}
+
 fn http_thread(
     config: Config,
     store: Arc<Store>,
@@ -75,31 +265,58 @@ fn http_thread(
     access_list: Arc<AccessList>,
     max_req: usize,
     validator: Arc<crate::udp::validator::Validator>,
+    limiter: Arc<ConnLimiter>,
+    auth_limiter: Arc<AuthFailLimiter>,
+    scrape_limiter: Arc<FullScrapeLimiter>,
 ) -> anyhow::Result<()> {
     let listener = create_listener(config.http.bind)?;
-    let mut rng = Rng::new();
-    let mut scratch: Vec<PeerEndpoint> = Vec::with_capacity(256);
-    // Cheap clone sharing the parent key + start instant.
-    let validator = validator.for_worker();
+    // Shared across spawned handlers so per-connection clones stay cheap.
+    let config = Arc::new(config);
     loop {
         match listener.accept() {
-            Ok((stream, _peer)) => {
-                stats.http_connections.fetch_add(1, Ordering::Relaxed);
-                let res = handle_conn(
-                    stream,
-                    _peer,
-                    &config,
-                    &store,
-                    &stats,
-                    &access_list,
-                    &mut rng,
-                    &mut scratch,
-                    max_req,
-                    &validator,
-                );
-                stats.http_connections.fetch_sub(1, Ordering::Relaxed);
+            Ok((mut stream, peer)) => {
+                let Some(permit) = limiter.try_acquire(peer.ip()) else {
+                    stats.http.blocked.fetch_add(1, Ordering::Relaxed);
+                    log::debug!("http conn limit hit, dropping {peer}");
+                    let _ = write_response(&mut stream, 503, "text/plain", b"server busy", None);
+                    continue;
+                };
+                let config = config.clone();
+                let store = store.clone();
+                let stats = stats.clone();
+                let access_list = access_list.clone();
+                let validator = validator.clone();
+                let auth_limiter = auth_limiter.clone();
+                let scrape_limiter = scrape_limiter.clone();
+                let res = std::thread::Builder::new()
+                    .name("http-conn".into())
+                    .spawn(move || {
+                        stats.http_connections.fetch_add(1, Ordering::Relaxed);
+                        let mut rng = Rng::new();
+                        let mut scratch: Vec<PeerEndpoint> = Vec::with_capacity(256);
+                        let v = validator.for_worker();
+                        let res = handle_conn(
+                            stream,
+                            peer,
+                            &config,
+                            &store,
+                            &stats,
+                            &access_list,
+                            &mut rng,
+                            &mut scratch,
+                            max_req,
+                            &v,
+                            permit,
+                            &auth_limiter,
+                            &scrape_limiter,
+                        );
+                        stats.http_connections.fetch_sub(1, Ordering::Relaxed);
+                        if let Err(e) = res {
+                            log::debug!("http conn error: {e}");
+                        }
+                    });
                 if let Err(e) = res {
-                    log::debug!("http conn error: {e}");
+                    log::error!("http conn spawn failed: {e}");
                 }
             }
             Err(e) => {
@@ -118,6 +335,7 @@ struct Request<'a> {
 
 type Response = (u16, &'static str, Vec<u8>);
 
+#[allow(clippy::too_many_arguments)]
 fn handle_conn(
     mut stream: TcpStream,
     peer: SocketAddr,
@@ -129,7 +347,16 @@ fn handle_conn(
     scratch: &mut Vec<PeerEndpoint>,
     max_req: usize,
     validator: &crate::udp::validator::Validator,
+    permit: ConnPermit,
+    auth_limiter: &AuthFailLimiter,
+    scrape_limiter: &FullScrapeLimiter,
 ) -> anyhow::Result<()> {
+    // Total connection deadline: bounds slowloris-style dribble attacks
+    // where each read() stays under the per-read timeout forever.
+    // conn_timeout_secs == 0 disables it (per-read timeout still applies).
+    let conn_timeout = config.http.conn_timeout_secs;
+    let deadline =
+        (conn_timeout > 0).then(|| Instant::now() + Duration::from_secs(conn_timeout));
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let mut buf = Vec::with_capacity(8192);
@@ -140,7 +367,10 @@ fn handle_conn(
             break pos + 4;
         }
         if buf.len() >= max_req {
-            return write_response(&mut stream, 431, "text/plain", b"request too large");
+            return write_response(&mut stream, 431, "text/plain", b"request too large", deadline);
+        }
+        if !wait_more(&mut stream, deadline)? {
+            return Ok(());
         }
         let mut chunk = [0u8; 8192];
         match stream.read(&mut chunk) {
@@ -162,8 +392,8 @@ fn handle_conn(
     // if proxy_ip_header is misconfigured, so it must NOT gate admin access.
     let conn_ip = peer.ip();
     // When a trusted proxy header is configured, the real client IP comes
-    // from it rather than the TCP peer — applies to WebSocket, /bep15 and
-    // every HTTP route uniformly.
+    // from its rightmost entry (what the proxy appended) rather than the
+    // TCP peer — applies to WebSocket, /bep15 and every HTTP route uniformly.
     let peer = match forwarded_client_ip(head, &config.http.proxy_ip_header) {
         Some(ip) => SocketAddr::new(ip, peer.port()),
         None => peer,
@@ -178,11 +408,12 @@ fn handle_conn(
             stats.clone(),
             access_list.clone(),
             validator.for_worker(),
+            permit,
         );
     }
     let req = match parse_head(head) {
         Some(r) => r,
-        None => return write_response(&mut stream, 400, "text/plain", b"bad request"),
+        None => return write_response(&mut stream, 400, "text/plain", b"bad request", deadline),
     };
 
     // Raw BEP-15 over HTTP: POST /bep15 with the same binary payload a UDP
@@ -191,10 +422,13 @@ fn handle_conn(
     if req.method == "POST" && (req.path == "/bep15" || req.path == "/udp") {
         let clen = content_length(head).unwrap_or(0);
         if clen > max_req {
-            return write_response(&mut stream, 413, "text/plain", b"body too large");
+            return write_response(&mut stream, 413, "text/plain", b"body too large", deadline);
         }
         let mut body = buf[header_end..].to_vec();
         while body.len() < clen {
+            if !wait_more(&mut stream, deadline)? {
+                return Ok(());
+            }
             let mut chunk = [0u8; 8192];
             match stream.read(&mut chunk) {
                 Ok(0) => break,
@@ -213,7 +447,6 @@ fn handle_conn(
         let resp = crate::ws::dispatch(
             &body,
             peer.ip(),
-            peer,
             config,
             store,
             stats,
@@ -224,30 +457,34 @@ fn handle_conn(
         );
         // dispatch() already accounts requests/bytes_rx/bytes_tx + proto counters.
         return match resp {
-            Some(bytes) => {
-                write_response(&mut stream, 200, "application/octet-stream", &bytes)
-            }
-            None => write_response(&mut stream, 204, "application/octet-stream", b""),
+            Some(bytes) => write_response(
+                &mut stream,
+                200,
+                "application/octet-stream",
+                &bytes,
+                deadline,
+            ),
+            None => write_response(&mut stream, 204, "application/octet-stream", b"", deadline),
         };
     }
 
     // Admin/stats routes may require auth or an IP allowlist. Public tracker
     // endpoints (/announce, /scrape, /bep15, WebSocket) are never gated.
     if is_admin_path(req.path) && admin_protected(&config.http) {
-        if let Some(code) = admin_gate(head, conn_ip, &config.http) {
-            return write_admin_denied(&mut stream, code);
+        if let Some(code) = admin_gate(head, conn_ip, &config.http, auth_limiter) {
+            return write_admin_denied(&mut stream, code, deadline);
         }
     }
 
     let (status, ctype, body) = route(
-        &req, peer, config, store, stats, access_list, rng, scratch,
+        &req, peer, config, store, stats, access_list, rng, scratch, scrape_limiter,
     );
     let head_len = head.len() as u64;
     let tx_len = body.len() as u64 + 160;
     stats.http.requests.fetch_add(1, Ordering::Relaxed);
     stats.http.bytes_rx.fetch_add(head_len, Ordering::Relaxed);
     stats.http.bytes_tx.fetch_add(tx_len, Ordering::Relaxed);
-    write_response(&mut stream, status, ctype, &body)
+    write_response(&mut stream, status, ctype, &body, deadline)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -260,6 +497,7 @@ fn route(
     access_list: &Arc<AccessList>,
     rng: &mut Rng,
     scratch: &mut Vec<PeerEndpoint>,
+    scrape_limiter: &FullScrapeLimiter,
 ) -> Response {
     if req.method != "GET" && req.method != "HEAD" {
         return (405, "text/plain", b"method not allowed".to_vec());
@@ -270,6 +508,7 @@ fn route(
             req.query,
             peer.ip(),
             config.protocol.allow_client_ip,
+            config.protocol.client_stats,
             store,
             stats,
             access_list,
@@ -278,7 +517,15 @@ fn route(
             rng,
             scratch,
         ),
-        "/scrape" => scrape_http(req.query, store, config.http.full_scrape),
+        "/scrape" => scrape_http(
+            req.query,
+            peer.ip(),
+            store,
+            config.http.full_scrape,
+            &config.http.full_scrape_allowlist,
+            scrape_limiter,
+            config.protocol.max_scrape_torrents,
+        ),
         "/api/stats" => (
             200,
             "application/json",
@@ -371,26 +618,36 @@ fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// Resolve the real client IP from a trusted proxy header (e.g.
-/// "X-Forwarded-For", "X-Real-IP"). Returns the first address of the first
-/// matching header, or None when the header is absent/unparseable so the
-/// caller falls back to the TCP peer address.
+/// "X-Forwarded-For", "X-Real-IP"). Returns the LAST address of the LAST
+/// matching header, or None when absent/unparseable so the caller falls
+/// back to the TCP peer address.
+///
+/// Rightmost, not leftmost: with append-style proxies
+/// (`$proxy_add_x_forwarded_for`) the client can inject arbitrary entries
+/// at the front — only the entry your trusted proxy appended last is
+/// trustworthy. Caveat: multi-proxy chains that all append yield the
+/// nearest proxy's IP here; have the last proxy overwrite the header
+/// (or terminate XFF at your edge) for correct client identity.
 fn forwarded_client_ip(head: &[u8], header_name: &str) -> Option<IpAddr> {
     if header_name.is_empty() {
         return None;
     }
     let text = std::str::from_utf8(head).ok()?;
+    let mut last: Option<&str> = None;
     for line in text.lines() {
         let Some((k, v)) = line.split_once(':') else {
             continue;
         };
-        if !k.trim().eq_ignore_ascii_case(header_name) {
-            continue;
+        if k.trim().eq_ignore_ascii_case(header_name) {
+            for entry in v.split(',') {
+                let e = entry.trim();
+                if !e.is_empty() {
+                    last = Some(e);
+                }
+            }
         }
-        // X-Forwarded-For is a comma list; the leftmost entry is the client.
-        let first = v.split(',').next()?.trim();
-        return first.parse::<IpAddr>().ok();
     }
-    None
+    last?.parse::<IpAddr>().ok()
 }
 
 /// Extract `Content-Length: N` from raw request headers (case-insensitive).
@@ -421,19 +678,48 @@ fn admin_protected(cfg: &crate::config::HttpConfig) -> bool {
 /// Returns None when the request may proceed, or Some(status) to reject.
 /// Allowlisted IPs bypass password auth; other clients need valid Basic
 /// credentials when `admin_user` is set. With only an allowlist configured,
-/// non-listed IPs get 403.
-fn admin_gate(head: &[u8], ip: IpAddr, cfg: &crate::config::HttpConfig) -> Option<u16> {
+/// non-listed IPs get 403. Failed credential attempts feed `throttle`,
+/// which bans repeat offenders with 429.
+fn admin_gate(
+    head: &[u8],
+    ip: IpAddr,
+    cfg: &crate::config::HttpConfig,
+    throttle: &AuthFailLimiter,
+) -> Option<u16> {
     if ip_in_allowlist(ip, &cfg.admin_allowlist) {
         return None;
     }
     if !cfg.admin_user.is_empty() {
-        return if basic_auth_ok(head, cfg) { None } else { Some(401) };
+        if throttle.is_banned(ip) {
+            return Some(429);
+        }
+        let attempted = auth_attempted(head);
+        let ok = basic_auth_ok(head, cfg);
+        throttle.record(ip, ok, attempted);
+        return if ok { None } else { Some(401) };
     }
     if cfg.admin_allowlist.is_empty() {
         None
     } else {
         Some(403)
     }
+}
+
+/// Whether the request presented an `Authorization: Basic ...` header —
+/// i.e. an actual credential guess, vs. a bare unauthenticated request.
+fn auth_attempted(head: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(head) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let Some((k, v)) = line.split_once(':') else {
+            return false;
+        };
+        k.trim().eq_ignore_ascii_case("authorization")
+            && v.trim()
+                .get(..6)
+                .is_some_and(|s| s.eq_ignore_ascii_case("basic "))
+    })
 }
 
 fn ip_in_allowlist(ip: IpAddr, list: &[String]) -> bool {
@@ -562,15 +848,21 @@ fn b64_decode(input: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Write a 401 (with WWW-Authenticate) or 403 rejection for admin routes.
-fn write_admin_denied(stream: &mut TcpStream, code: u16) -> anyhow::Result<()> {
+fn write_admin_denied(
+    stream: &mut TcpStream,
+    code: u16,
+    deadline: Option<Instant>,
+) -> anyhow::Result<()> {
     let (reason, body, extra) = match code {
         401 => (
             "Unauthorized",
             &b"authentication required"[..],
             "WWW-Authenticate: Basic realm=\"tsunami\"\r\n",
         ),
+        429 => ("Too Many Requests", &b"too many failed attempts"[..], ""),
         _ => ("Forbidden", &b"forbidden"[..], ""),
     };
+    set_write_deadline(stream, deadline);
     let head = format!(
         "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
         body.len()
@@ -685,6 +977,7 @@ fn announce_http(
     query: &str,
     src_ip: IpAddr,
     allow_client_ip: bool,
+    client_stats: bool,
     store: &Arc<Store>,
     stats: &Arc<Stats>,
     access_list: &Arc<AccessList>,
@@ -770,7 +1063,7 @@ fn announce_http(
         }
         SwarmEvent::Paused | SwarmEvent::None => {}
     }
-    if store.store_peer_id {
+    if client_stats {
         stats.client_stats.record(&peer_id);
     }
 
@@ -860,12 +1153,24 @@ fn build_peer_list(
 
 // ---------------- BEP 12 scrape ----------------
 
-fn scrape_http(query: &str, store: &Arc<Store>, full_scrape: bool) -> Response {
+fn scrape_http(
+    query: &str,
+    client_ip: IpAddr,
+    store: &Arc<Store>,
+    full_scrape: bool,
+    full_scrape_allowlist: &[String],
+    scrape_limiter: &FullScrapeLimiter,
+    max_torrents: usize,
+) -> Response {
     let params: QueryParams = parse_query(query).into();
-    // collect all info_hash params (repeated key)
+    // Collect info_hash params (repeated key), capped like the UDP scrape
+    // path — each hash costs a shard read lock + O(peers) downloader scan.
     let mut hashes: Vec<InfoHash> = Vec::new();
     for (k, v) in params.0.iter() {
         if k == b"info_hash" {
+            if hashes.len() >= max_torrents {
+                break;
+            }
             if let Some(h) = as_20(v) {
                 hashes.push(h);
             }
@@ -877,6 +1182,17 @@ fn scrape_http(query: &str, store: &Arc<Store>, full_scrape: bool) -> Response {
         if !full_scrape {
             return (400, "text/plain", b"missing info_hash".to_vec());
         }
+        // Full scrape walks every torrent and every peer — gate it behind
+        // the allowlist when one is configured so it can't be used as a
+        // cheap CPU amplifier by arbitrary clients.
+        if !full_scrape_allowlist.is_empty()
+            && !ip_in_allowlist(client_ip, full_scrape_allowlist)
+        {
+            return (403, "text/plain", b"full scrape not allowed".to_vec());
+        }
+        if !scrape_limiter.allow(client_ip) {
+            return (429, "text/plain", b"full scrape rate limited".to_vec());
+        }
         // BEP-12 "full scrape": every tracked torrent.
         for (h, s, l, d) in store.all_scrape() {
             rows.push((h, s as i64, l as i64, d as i64));
@@ -886,6 +1202,22 @@ fn scrape_http(query: &str, store: &Arc<Store>, full_scrape: bool) -> Response {
         for (h, &(s, _c, l, d)) in hashes.iter().zip(stats.iter()) {
             rows.push((*h, s as i64, l as i64, d as i64));
         }
+    }
+    // `format=tsv` — one "hexhash seeders leechers downloaders" line per
+    // torrent. Non-standard extension for bulk/indexer consumers; the
+    // BEP-12 bencode stays the default. Full scrapes are already gated
+    // by the allowlist + rate limiter above.
+    if params.get_str(b"format") == Some("tsv") {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut body = Vec::with_capacity(rows.len() * 72);
+        for (h, s, l, d) in &rows {
+            for &b in h.iter() {
+                body.push(HEX[(b >> 4) as usize]);
+                body.push(HEX[(b & 0xF) as usize]);
+            }
+            let _ = write!(body, " {s} {l} {d}\n");
+        }
+        return (200, "text/tab-separated-values", body);
     }
     let mut enc = Encoder::new();
     enc.dict_begin();
@@ -1067,11 +1399,39 @@ fn api_timeseries_csv(query: &str, stats: &Arc<Stats>) -> Response {
     )
 }
 
+/// Arm the read timeout for the next chunk: the time left until the
+/// connection deadline, capped at the usual 30s per-read timeout.
+/// Returns Ok(false) once the deadline has passed.
+fn wait_more(stream: &mut TcpStream, deadline: Option<Instant>) -> anyhow::Result<bool> {
+    match deadline {
+        Some(d) => {
+            let rem = d.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Ok(false);
+            }
+            stream.set_read_timeout(Some(rem.min(Duration::from_secs(30))))?;
+            Ok(true)
+        }
+        None => Ok(true),
+    }
+}
+
+/// Bound a response write by the connection deadline (30s when there is
+/// no deadline), so a client that stops reading can't hold the slot.
+fn set_write_deadline(stream: &mut TcpStream, deadline: Option<Instant>) {
+    let to = match deadline {
+        Some(d) => d.saturating_duration_since(Instant::now()),
+        None => Duration::from_secs(30),
+    };
+    let _ = stream.set_write_timeout(Some(to.max(Duration::from_millis(1))));
+}
+
 fn write_response(
     stream: &mut TcpStream,
     status: u16,
     ctype: &str,
     body: &[u8],
+    deadline: Option<Instant>,
 ) -> anyhow::Result<()> {
     let reason = match status {
         200 => "OK",
@@ -1081,9 +1441,12 @@ fn write_response(
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
         _ => "Error",
     };
+    set_write_deadline(stream, deadline);
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -1096,9 +1459,36 @@ fn write_response(
 
 #[cfg(test)]
 mod tests {
-    use super::mask_ip;
+    use super::{mask_ip, ConnLimiter};
     use std::net::IpAddr;
     use std::str::FromStr;
+    use std::sync::Arc;
+
+    #[test]
+    fn conn_limiter_caps_total_and_per_ip() {
+        let lim = Arc::new(ConnLimiter::new(2, 1));
+        let ip = |s: &str| IpAddr::from_str(s).unwrap();
+        let a = lim.try_acquire(ip("1.1.1.1")).unwrap();
+        // Per-IP cap (1) rejects the same IP even though total has room.
+        assert!(lim.try_acquire(ip("1.1.1.1")).is_none());
+        // A different IP takes the second (last) total slot.
+        let b = lim.try_acquire(ip("2.2.2.2")).unwrap();
+        assert!(lim.try_acquire(ip("3.3.3.3")).is_none());
+        // Dropping a permit frees its slot.
+        drop(a);
+        assert!(lim.try_acquire(ip("3.3.3.3")).is_some());
+        drop(b);
+    }
+
+    #[test]
+    fn conn_limiter_unlimited_when_zero() {
+        let lim = Arc::new(ConnLimiter::new(0, 0));
+        let ip = IpAddr::from_str("10.0.0.1").unwrap();
+        let mut guards = Vec::new();
+        for _ in 0..1000 {
+            guards.push(lim.try_acquire(ip).unwrap());
+        }
+    }
 
     #[test]
     fn mask_ipv4_keeps_first_and_last() {

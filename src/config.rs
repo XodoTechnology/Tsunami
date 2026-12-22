@@ -58,7 +58,7 @@ pub struct ProtocolConfig {
     pub max_peer_age: u32,
     /// Max peers returned per announce.
     pub max_response_peers: usize,
-    /// Max info hashes per UDP scrape.
+    /// Max info hashes per scrape request (UDP + HTTP).
     pub max_scrape_torrents: usize,
     /// Connection-id validity window (seconds).
     pub max_connection_age: u64,
@@ -111,16 +111,30 @@ pub struct HttpConfig {
     /// Allow `GET /scrape` with no info_hash params to return stats for
     /// ALL tracked torrents (BEP-12 "full scrape"). HTTP only — see docs.
     pub full_scrape: bool,
+    /// Optional source-IP allowlist (exact IPs or CIDRs) permitted to use
+    /// full scrape. Only consulted when `full_scrape` is true and a
+    /// `/scrape` request carries no `info_hash` params — per-hash scrapes
+    /// stay public for everyone. Empty = unrestricted (anyone may full
+    /// scrape); non-empty = only listed IPs, others get 403. The client IP
+    /// is the same effective IP used for announce identity, i.e. the
+    /// forwarded header value when `proxy_ip_header` is configured.
+    pub full_scrape_allowlist: Vec<String>,
+    /// Minimum seconds between full scrapes per client IP (0 = unlimited).
+    /// Only applies to `/scrape` requests with no `info_hash` params.
+    pub full_scrape_min_interval_secs: u64,
     /// Name of a header carrying the real client IP when Tsunami sits
     /// behind a reverse proxy / load balancer you control — e.g.
-    /// "X-Forwarded-For" or "X-Real-IP". When set, the first address in
+    /// "X-Forwarded-For" or "X-Real-IP". When set, the LAST address in
     /// that header is used as the client IP for announce/scrape/`/bep15`/
     /// WebSocket instead of the TCP peer address, so peers register their
     /// true IP rather than the proxy's.
     ///
-    /// Leave empty to use the TCP peer address. ONLY enable when the proxy
-    /// always sets or overwrites this header — otherwise clients can spoof
-    /// it to forge peer identity and evade per-IP controls.
+    /// The last (rightmost) entry is the one your trusted proxy appended —
+    /// earlier entries are client-supplied and spoofable. For multi-proxy
+    /// chains have the last proxy overwrite the header. Leave empty to use
+    /// the TCP peer address. ONLY enable when the proxy always sets or
+    /// overwrites this header — otherwise clients can spoof it to forge
+    /// peer identity and evade per-IP controls.
     pub proxy_ip_header: String,
     /// Serve a self-contained HTML stats dashboard at `/` and `/dashboard`.
     /// It only exposes the same data as the public JSON APIs.
@@ -148,6 +162,18 @@ pub struct HttpConfig {
     /// (fixed window). Protects the WS endpoint from per-connection floods;
     /// legit clients send one announce per interval. 0 = unlimited.
     pub websocket_msgs_per_sec: u32,
+    /// Max concurrent HTTP connections across all `http.threads` accept
+    /// threads; every accepted connection runs on its own thread. Over-limit
+    /// connections are rejected with 503 and counted as `blocked`.
+    /// WebSocket sessions hold their slot until they close. 0 = unlimited.
+    pub max_connections: usize,
+    /// Max concurrent connections per TCP source IP — the real peer address,
+    /// never the forwarded header. 0 = unlimited.
+    pub max_connections_per_ip: usize,
+    /// Total seconds a connection may stay open, covering headers, body and
+    /// response — cuts off slowloris-style dribble attacks. The per-read
+    /// timeout still applies. 0 = no total deadline.
+    pub conn_timeout_secs: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -321,6 +347,8 @@ impl Default for HttpConfig {
             threads: 4,
             max_request_bytes: 256 * 1024,
             full_scrape: false,
+            full_scrape_allowlist: Vec::new(),
+            full_scrape_min_interval_secs: 0,
             proxy_ip_header: String::new(),
             dashboard: true,
             admin_user: String::new(),
@@ -328,6 +356,9 @@ impl Default for HttpConfig {
             admin_allowlist: Vec::new(),
             mask_peer_ips: true,
             websocket_msgs_per_sec: 50,
+            max_connections: 256,
+            max_connections_per_ip: 32,
+            conn_timeout_secs: 30,
         }
     }
 }
@@ -401,6 +432,86 @@ impl Default for LoggingConfig {
 }
 
 impl Config {
+    /// Sanity-check the loaded config; logs warnings for values that are
+    /// almost certainly mistakes. Non-fatal — the tracker still runs.
+    pub fn validate(&self) {
+        let p = &self.protocol;
+        if p.peer_announce_interval <= 0 {
+            log::warn!(
+                "protocol.peer_announce_interval = {} — announce responses need a positive interval",
+                p.peer_announce_interval
+            );
+        } else if p.announce_jitter_secs as i64 > p.peer_announce_interval as i64 / 2 {
+            log::warn!(
+                "protocol.announce_jitter_secs ({}) exceeds half of peer_announce_interval ({}) — jitter will dominate the interval",
+                p.announce_jitter_secs,
+                p.peer_announce_interval
+            );
+        }
+        if p.max_connection_age == 0 {
+            log::warn!("protocol.max_connection_age = 0 — connection ids expire immediately");
+        }
+        if p.peer_announce_interval > 0
+            && (p.max_peer_age as u64) < (p.peer_announce_interval as u64) * 2
+        {
+            log::warn!(
+                "protocol.max_peer_age ({}) is under 2x peer_announce_interval ({}) — peers may expire between announces",
+                p.max_peer_age,
+                p.peer_announce_interval
+            );
+        }
+        // Scrape wire size is ~16 + 20B/hash; RX buffers cap at 2048B
+        // (udp REQUEST_BUF_LEN), so hashes past ~100 can't be received.
+        if p.max_scrape_torrents > 100 {
+            log::warn!(
+                "protocol.max_scrape_torrents = {} — scrape requests need ~{}B but RX buffers cap at 2048B; hashes beyond ~100 are silently truncated",
+                p.max_scrape_torrents,
+                16 + p.max_scrape_torrents * 20
+            );
+        }
+        if self.network.socket_workers > 4096 {
+            log::warn!(
+                "network.socket_workers = {} — each worker owns rings, sockets and threads; likely a mistake",
+                self.network.socket_workers
+            );
+        }
+        if self.network.swarm_shards > (1 << 20) {
+            log::warn!(
+                "network.swarm_shards = {} — each shard allocates locks and maps; likely a mistake",
+                self.network.swarm_shards
+            );
+        }
+        let am = self.access_list.mode.to_ascii_lowercase();
+        if !am.is_empty()
+            && !matches!(
+                am.as_str(),
+                "off" | "allow" | "whitelist" | "white" | "deny" | "blacklist" | "black"
+            )
+        {
+            log::warn!(
+                "access_list.mode '{}' is not recognized — treated as \"off\"",
+                self.access_list.mode
+            );
+        }
+        if !self.protocol.conn_key_path.is_empty() {
+            let key_path = std::path::Path::new(&self.protocol.conn_key_path);
+            if let Some(parent) = key_path.parent() {
+                if !parent.as_os_str().is_empty() && !parent.exists() {
+                    log::warn!(
+                        "protocol.conn_key_path parent directory {} does not exist — key won't persist",
+                        parent.display()
+                    );
+                }
+            }
+        }
+        if self.http.max_request_bytes < 4096 {
+            log::warn!(
+                "http.max_request_bytes = {} — large scrape URLs may not fit",
+                self.http.max_request_bytes
+            );
+        }
+    }
+
     pub fn load(path: Option<&str>) -> anyhow::Result<Self> {
         match path {
             Some(p) => {

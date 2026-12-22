@@ -105,7 +105,6 @@ struct RawBufRing {
     buffers_addr: *mut u8,
     local_tail: Cell<u16>,
     tail_addr: *const AtomicU16,
-    registered: Cell<bool>,
 }
 
 impl RawBufRing {
@@ -156,7 +155,6 @@ impl RawBufRing {
             buffers_addr,
             local_tail: Cell::new(0),
             tail_addr,
-            registered: Cell::new(false),
         };
 
         // offer all buffers to the kernel
@@ -178,7 +176,6 @@ impl RawBufRing {
             self.bgid,
             0,
         )?;
-        self.registered.set(true);
         Ok(())
     }
 

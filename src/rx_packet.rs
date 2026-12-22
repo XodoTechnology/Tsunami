@@ -16,7 +16,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -37,13 +36,16 @@ const SOL_PACKET: i32 = 263;
 const PACKET_VERSION: i32 = 10;
 const PACKET_RX_RING: i32 = 5;
 const PACKET_FANOUT: i32 = 18;
+const PACKET_IGNORE_OUTGOING: i32 = 23;
 const FANOUT_HASH: u16 = 1;
 const TPACKET_V1: i32 = 0;
 const TP_STATUS_USER: u32 = 0x1; // (1 << 0)
 const TP_STATUS_KERNEL: u32 = 0x0; // kernel-owned/free — NOT 2!
 
 const BLOCK_SIZE: usize = 65536; // must be multiple of frame size
-const FRAME_SIZE: usize = 2048; // covers max UDP payload + L2/L3/L4
+// TPACKET_V1 frame slot size. Frames larger than this arrive truncated;
+// the IP/UDP length checks in parse_udp bound reads to what was captured.
+const FRAME_SIZE: usize = 2048;
 // Frames per ring: kept small enough that a full status scan stays in L3.
 // 2048 frames * 2KiB = 4MiB per ring; env override for tuning.
 fn frame_nr() -> usize {
@@ -182,23 +184,36 @@ impl PacketRing {
         unsafe { (fp as *mut u64).write_volatile(v as u64) };
     }
 
-    /// tp_len (u32 at header+8) — captured frame length.
+    /// tp_snaplen (u32 at header+12) — bytes actually captured into the
+    /// slot; <= tp_len when the wire frame exceeded the slot size.
     #[inline]
-    fn frame_len(&self, fp: *const u8) -> usize {
-        unsafe { (fp.add(8) as *const u32).read_volatile() as usize }
+    fn snap_len(&self, fp: *const u8) -> usize {
+        unsafe { (fp.add(12) as *const u32).read_volatile() as usize }
     }
 
-    /// tp_net (u16 at header+18) — kernel's network-header offset. Its base
-    /// is version/kernel dependent, so callers verify before trusting it.
+    /// tp_mac (u16 at header+16) — offset from frame start to the L2
+    /// header. Packet data occupies [tp_mac, tp_mac + tp_snaplen).
+    #[inline]
+    fn tp_mac(&self, fp: *const u8) -> usize {
+        unsafe { (fp.add(16) as *const u16).read_volatile() as usize }
+    }
+
+    /// tp_net (u16 at header+18) — offset from frame start to the IP
+    /// header. Verified against a live ring: tp_net is frame-relative,
+    /// NOT relative to tp_mac or the tpacket header.
     #[inline]
     fn tp_net(&self, fp: *const u8) -> usize {
         unsafe { (fp.add(18) as *const u16).read_volatile() as usize }
     }
 
-    /// Find the IP header offset within a frame by scanning for a plausible
-    /// IPv4/IPv6 header. Returns offset from frame start, or None.
-    fn find_ip_offset(&self, fp: *const u8, flen: usize) -> Option<usize> {
-        let hi = flen.min(FRAME_SIZE).saturating_sub(48);
+    /// Find the IP header offset within a frame by scanning the captured
+    /// data region for a plausible IPv4/IPv6 header. `data_end` is the
+    /// fp-relative end of captured bytes. Returns offset from frame
+    /// start, or None.
+    fn find_ip_offset(&self, fp: *const u8, data_end: usize) -> Option<usize> {
+        // Need at least a full IP header + UDP header + 1 payload byte
+        // past the candidate for the sanity checks below.
+        let hi = data_end.saturating_sub(29);
         // scan [32, hi): first byte that looks like an IP version nibble and
         // passes a quick sanity check wins. Zeros/padding can't match.
         for off in 32..hi {
@@ -329,6 +344,24 @@ fn open_packet_socket(ifindex: i32, eth_proto: u16, fanout_id: u16) -> Result<So
     if ret != 0 {
         return Err(anyhow!("packet bind: {}", std::io::Error::last_os_error()));
     }
+    // Don't tap our own outgoing traffic — halves ring churn on busy hosts.
+    // Failure is non-fatal: not all kernels/configs honor it.
+    let one: i32 = 1;
+    let r = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            SOL_PACKET,
+            PACKET_IGNORE_OUTGOING,
+            &one as *const _ as *const libc::c_void,
+            mem::size_of::<i32>() as u32,
+        )
+    };
+    if r != 0 {
+        log::debug!(
+            "PACKET_IGNORE_OUTGOING unsupported: {}",
+            std::io::Error::last_os_error()
+        );
+    }
     // Join the fanout group: without this every worker socket receives a
     // copy of every packet (packet sockets are taps). FANOUT_HASH keeps a
     // flow on one worker; the connection validator is stateless so any
@@ -457,6 +490,17 @@ fn worker_main(
         return Err(anyhow!("no packet sockets configured"));
     }
 
+    // Poll set over every packet socket: when a full drain pass finds no
+    // data we block here instead of busy-polling each ring.
+    let mut pfds: Vec<libc::pollfd> = rings
+        .iter()
+        .map(|(_, psock, _)| libc::pollfd {
+            fd: psock.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+
     let mut rng = Rng::new();
     let mut rl = RateLimiter::new(
         config.ratelimit.announce_per_sec,
@@ -489,21 +533,27 @@ fn worker_main(
                 if ring.status(fp) & TP_STATUS_USER == 0 {
                     continue;
                 }
-                let flen = ring.frame_len(fp);
+                // Captured data occupies [tp_mac, tp_mac + tp_snaplen);
+                // the IP header sits at tp_net (frame-relative, verified).
+                let mac = ring.tp_mac(fp);
+                let data_end = (mac + ring.snap_len(fp)).min(FRAME_SIZE);
                 // Resolve IP header offset: cached value first (verified),
-                // else kernel tp_net hint (base 16 on this kernel), else scan.
+                // else kernel tp_net hint, else content scan.
                 let mut net_off = ring.net_cache.get();
-                let cached_ok = net_off != 0
+                let cached_ok = net_off >= 32
                     && net_off + 20 <= FRAME_SIZE
+                    && net_off < data_end
                     && matches!(unsafe { *fp.add(net_off) } >> 4, 4 | 6);
                 if !cached_ok {
-                    let cand = 16 + ring.tp_net(fp);
-                    net_off = if cand + 20 <= FRAME_SIZE
+                    let cand = ring.tp_net(fp);
+                    net_off = if cand >= 32
+                        && cand + 20 <= FRAME_SIZE
+                        && cand < data_end
                         && matches!(unsafe { *fp.add(cand) } >> 4, 4 | 6)
                     {
                         cand
                     } else {
-                        match ring.find_ip_offset(fp, flen) {
+                        match ring.find_ip_offset(fp, data_end) {
                             Some(o) => o,
                             None => {
                                 ring.set_status(fp, TP_STATUS_KERNEL);
@@ -514,8 +564,10 @@ fn worker_main(
                     ring.net_cache.set(net_off);
                 }
                 let ip_start = unsafe { fp.add(net_off) };
-                // `avail` bounds all reads to the mapped frame slot.
-                let avail = FRAME_SIZE - net_off;
+                // `avail` bounds all reads to the captured frame: bytes from
+                // the IP header to the end of captured data. parse_udp's
+                // length checks keep reads inside this bound.
+                let avail = data_end.saturating_sub(net_off);
                 if let Some((src, dport, payload)) = parse_udp(ip_start, avail) {
                     let want = if src.is_ipv4() {
                         config.network.bind_ipv4.port()
@@ -548,14 +600,21 @@ fn worker_main(
             }
         }
         if !any {
-            std::thread::sleep(Duration::from_micros(50));
+            // Nothing queued on any ring: block until a packet arrives
+            // (100ms cap as a sanity bound) rather than spin at 50µs.
+            for p in pfds.iter_mut() {
+                p.revents = 0;
+            }
+            unsafe {
+                libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 100);
+            }
         }
     }
 }
 
 /// Parse IP packet at `ip` (points at IP header). `avail` = bytes from `ip`
 /// to the end of the mapped frame slot — every read is bounds-checked
-/// against it so a corrupt tp_net/tp_len can never escape the ring.
+/// against it so a corrupt tp_net/tp_snaplen can never escape the ring.
 /// Returns (src SocketAddr, udp dest port, payload slice).
 fn parse_udp<'a>(ip: *const u8, avail: usize) -> Option<(SocketAddr, u16, &'a [u8])> {
     unsafe {
@@ -569,6 +628,13 @@ fn parse_udp<'a>(ip: *const u8, avail: usize) -> Option<(SocketAddr, u16, &'a [u
                 if ihl < 20 || ihl > avail || *ip.add(9) != 17 {
                     return None; // UDP only
                 }
+                // IP total length must fit inside the captured bound —
+                // otherwise the capture truncated mid-packet and the UDP
+                // payload can't be trusted.
+                let tot = u16::from_be_bytes([*ip.add(2), *ip.add(3)]) as usize;
+                if tot < ihl || tot > avail {
+                    return None;
+                }
                 let src_ip = Ipv4Addr::from(u32::from_be_bytes([
                     *ip.add(12), *ip.add(13), *ip.add(14), *ip.add(15),
                 ]));
@@ -579,7 +645,7 @@ fn parse_udp<'a>(ip: *const u8, avail: usize) -> Option<(SocketAddr, u16, &'a [u
                 let sport = u16::from_be_bytes([*udp, *udp.add(1)]);
                 let dport = u16::from_be_bytes([*udp.add(2), *udp.add(3)]);
                 let ulen = u16::from_be_bytes([*udp.add(4), *udp.add(5)]) as usize;
-                if ulen < 8 || ulen - 8 > avail - ihl - 8 {
+                if ulen < 8 || ulen > tot - ihl || ulen - 8 > avail - ihl - 8 {
                     return None;
                 }
                 let payload = std::slice::from_raw_parts(udp.add(8), ulen - 8);
@@ -591,13 +657,19 @@ fn parse_udp<'a>(ip: *const u8, avail: usize) -> Option<(SocketAddr, u16, &'a [u
                 if avail < 48 || *ip.add(6) != 17 {
                     return None;
                 }
+                // Payload length must fit the captured bound; plen==0 is a
+                // jumbogram we can't size — skip it.
+                let plen = u16::from_be_bytes([*ip.add(4), *ip.add(5)]) as usize;
+                if plen == 0 || plen + 40 > avail {
+                    return None;
+                }
                 let mut src = [0u8; 16];
                 src.copy_from_slice(std::slice::from_raw_parts(ip.add(8), 16));
                 let udp = ip.add(40);
                 let sport = u16::from_be_bytes([*udp, *udp.add(1)]);
                 let dport = u16::from_be_bytes([*udp.add(2), *udp.add(3)]);
                 let ulen = u16::from_be_bytes([*udp.add(4), *udp.add(5)]) as usize;
-                if ulen < 8 || ulen - 8 > avail - 48 {
+                if ulen < 8 || ulen > plen || ulen - 8 > avail - 48 {
                     return None;
                 }
                 let payload = std::slice::from_raw_parts(udp.add(8), ulen - 8);
@@ -637,7 +709,7 @@ pub fn process_packet(
     local.requests.fetch_add(1, Ordering::Relaxed);
     local.bytes_rx.fetch_add(payload.len() as u64 + hdr_len, Ordering::Relaxed);
 
-    let resp_len = match protocol::parse_request(payload, config.protocol.max_scrape_torrents) {
+    let resp_len = match protocol::parse_request(payload) {
         ParseResult::Ok(ParsedRequest::Connect { transaction_id }) => {
             if !ip_limiter.allow(ip) {
                 local.rate_limited.fetch_add(1, Ordering::Relaxed);
@@ -704,6 +776,9 @@ pub fn process_packet(
                     Some((interval, seeders, leechers, added, removed)) => {
                         if added { stats.peers_added.fetch_add(1, Ordering::Relaxed); }
                         if removed { stats.peers_removed.fetch_add(1, Ordering::Relaxed); }
+                        crate::hooks::announce_event(
+                            event, &info_hash, announce_ip, req.port, &req.peer_id, req.left, now,
+                        );
                         let mut o = protocol::write_announce_header(
                             out, req.transaction_id, interval,
                             leechers as i32, seeders as i32,

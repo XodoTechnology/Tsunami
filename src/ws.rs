@@ -140,7 +140,9 @@ fn write_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> Result<()>
 
 /// Perform the handshake on `stream` and move the connection to a
 /// dedicated thread. Called from the HTTP handler; frees the HTTP thread.
-pub fn handle_upgrade(
+/// `permit` keeps the connection's HTTP limiter slot for the whole
+/// session, so upgraded conns can't bypass the connection caps.
+pub(crate) fn handle_upgrade(
     mut stream: TcpStream,
     head: &[u8],
     peer: SocketAddr,
@@ -149,6 +151,7 @@ pub fn handle_upgrade(
     stats: Arc<Stats>,
     access_list: Arc<AccessList>,
     validator: Validator,
+    permit: crate::http::ConnPermit,
 ) -> Result<()> {
     let key = header(head, "sec-websocket-key").context("missing sec-websocket-key")?;
     let accept = ws_accept(key);
@@ -167,6 +170,8 @@ pub fn handle_upgrade(
         .spawn(move || {
             let r = ws_session(stream, peer, &config, &store, &stats, &access_list, validator);
             stats.http_connections.fetch_sub(1, Ordering::Relaxed);
+            // Hold the limiter slot until the session thread exits.
+            drop(permit);
             if let Err(e) = r {
                 log::debug!("ws session ended: {e}");
             }
@@ -216,13 +221,12 @@ fn ws_session(
             }
             0xA => continue, // pong
             0x1 | 0x2 => {
-                if fin {
-                    cur.clear();
-                    cur.extend_from_slice(&payload);
-                } else {
-                    cur.clear();
-                    cur.extend_from_slice(&payload);
-                    in_frag = true;
+                // A new data frame abandons any fragmented message in
+                // progress (also clears a stale in_frag from before).
+                cur.clear();
+                cur.extend_from_slice(&payload);
+                in_frag = !fin;
+                if !fin {
                     continue;
                 }
             }
@@ -252,7 +256,7 @@ fn ws_session(
             }
         }
         if let Some(resp) = dispatch(
-            &cur, ip, peer, config, store, stats, access_list, &mut validator, &mut rng,
+            &cur, ip, config, store, stats, access_list, &mut validator, &mut rng,
             &mut scratch,
         ) {
             write_frame(&mut stream, 0x2, &resp)?;
@@ -273,7 +277,6 @@ fn unix_now() -> u32 {
 pub(crate) fn dispatch(
     payload: &[u8],
     ip: IpAddr,
-    peer: SocketAddr,
     config: &Config,
     store: &Store,
     stats: &Stats,
@@ -284,7 +287,7 @@ pub(crate) fn dispatch(
 ) -> Option<Vec<u8>> {
     stats.http.requests.fetch_add(1, Ordering::Relaxed);
     stats.http.bytes_rx.fetch_add(payload.len() as u64, Ordering::Relaxed);
-    let out = match protocol::parse_request(payload, config.protocol.max_scrape_torrents) {
+    let out = match protocol::parse_request(payload) {
         ParseResult::Ok(ParsedRequest::Connect { transaction_id }) => {
             stats.http.connects.fetch_add(1, Ordering::Relaxed);
             let conn_id = validator.create(ip);
@@ -302,15 +305,17 @@ pub(crate) fn dispatch(
             if !validator.valid(ip, req.connection_id) {
                 return None;
             }
+            // Same rule as UDP: port 0 is a protocol error. (The TCP
+            // source port is ephemeral and would publish a dead endpoint.)
+            if req.port == 0 {
+                return Some(err_resp(req.transaction_id, "port can't be 0"));
+            }
             let info_hash: InfoHash = req.info_hash;
             if !access_list.allows(&info_hash) {
                 stats.http.errors.fetch_add(1, Ordering::Relaxed);
                 return Some(err_resp(req.transaction_id, "info hash not allowed"));
             }
             stats.http.announces.fetch_add(1, Ordering::Relaxed);
-            // WS clients may not have a UDP port; fall back to the TCP
-            // remote port so the peer key stays unique per connection.
-            let port = if req.port == 0 { peer.port() } else { req.port };
             let event = swarm::AnnounceEvent::from_wire(req.event as i32);
             match event {
                 swarm::AnnounceEvent::Started => {
@@ -324,6 +329,9 @@ pub(crate) fn dispatch(
                 }
                 swarm::AnnounceEvent::Paused | swarm::AnnounceEvent::None => {}
             }
+            if config.protocol.client_stats {
+                stats.client_stats.record(&req.peer_id);
+            }
             let now = unix_now();
             // Optional client-supplied IP becomes the swarm address only when
             // allow_client_ip is on; `ip` stays authoritative for conn_id.
@@ -335,7 +343,7 @@ pub(crate) fn dispatch(
             match store.announce(
                 &info_hash,
                 announce_ip,
-                port,
+                req.port,
                 req.peer_id,
                 req.left,
                 event,
@@ -352,7 +360,7 @@ pub(crate) fn dispatch(
                         stats.peers_removed.fetch_add(1, Ordering::Relaxed);
                     }
                     crate::hooks::announce_event(
-                        event, &info_hash, announce_ip, port, &req.peer_id, req.left, now,
+                        event, &info_hash, announce_ip, req.port, &req.peer_id, req.left, now,
                     );
                     let mut b = vec![0u8; 64 + scratch.len() * 18];
                     let mut o = protocol::write_announce_header(

@@ -61,7 +61,6 @@ pub struct AnnounceRequest {
     pub numwant: i32,
     pub port: u16,
     /// Client-supplied IP field (usually 0). Source address is authoritative.
-    #[allow(dead_code)]
     pub ip_field: [u8; 4],
 }
 
@@ -112,11 +111,9 @@ fn be_i64(b: &[u8]) -> i64 {
 
 /// Parse a UDP tracker datagram payload.
 ///
-/// `max_scrape_torrents` caps the number of info hashes honored in a scrape.
-pub fn parse_request<'a>(
-    data: &'a [u8],
-    max_scrape_torrents: usize,
-) -> ParseResult<'a> {
+/// Scrape hash counts are NOT capped here — callers apply
+/// `max_scrape_torrents` when consuming `ParsedRequest::Scrape`.
+pub fn parse_request<'a>(data: &'a [u8]) -> ParseResult<'a> {
     if data.len() < 16 {
         return ParseResult::Err(ParseFailure::Drop);
     }
@@ -185,10 +182,6 @@ pub fn parse_request<'a>(
                     message: "full scrapes are not allowed",
                 });
             }
-            let count = (rest.len() / 20).min(max_scrape_torrents);
-            // Build a slice of [u8;20] views is not possible; return raw slice
-            // and let caller chunk it.
-            let _ = count;
             ParseResult::Ok(ParsedRequest::Scrape {
                 connection_id: be_i64(&data[0..8]),
                 transaction_id: be_i32(&data[12..16]),
@@ -221,8 +214,12 @@ pub fn write_connect_response(buf: &mut [u8], transaction_id: i32, connection_id
     16
 }
 
-/// Serialize an error response. Returns length.
+/// Serialize an error response. Returns length. Writes nothing and
+/// returns 0 if `buf` can't hold the 8-byte header.
 pub fn write_error_response(buf: &mut [u8], transaction_id: i32, message: &str) -> usize {
+    if buf.len() < 8 {
+        return 0;
+    }
     put_i32be(buf, 0, 3); // action = 3
     put_i32be(buf, 4, transaction_id);
     let m = message.as_bytes();
@@ -307,7 +304,7 @@ mod tests {
         pkt.extend_from_slice(&PROTOCOL_IDENTIFIER.to_be_bytes());
         pkt.extend_from_slice(&0i32.to_be_bytes());
         pkt.extend_from_slice(&1234i32.to_be_bytes());
-        match parse_request(&pkt, 10) {
+        match parse_request(&pkt) {
             ParseResult::Ok(ParsedRequest::Connect { transaction_id }) => {
                 assert_eq!(transaction_id, 1234);
             }
@@ -335,7 +332,7 @@ mod tests {
         pkt[88..92].copy_from_slice(&5i32.to_be_bytes()); // key
         pkt[92..96].copy_from_slice(&50i32.to_be_bytes()); // numwant
         pkt[96..98].copy_from_slice(&6881u16.to_be_bytes()); // port
-        match parse_request(&pkt, 10) {
+        match parse_request(&pkt) {
             ParseResult::Ok(ParsedRequest::Announce(r)) => {
                 assert_eq!(r.connection_id, 42);
                 assert_eq!(r.transaction_id, 77);

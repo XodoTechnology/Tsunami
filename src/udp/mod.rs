@@ -259,6 +259,10 @@ pub struct Worker {
     recv_draining: bool,
     /// bit0 = v4, bit1 = v6 — recvs still awaiting a terminal CQE.
     drain_mask: u8,
+    /// bit0 = v4, bit1 = v6 — recv SQEs still to be pushed onto the SQ
+    /// after a ring rebuild. Bits clear only on successful push, so a
+    /// full SQ can never silently lose a family's recv.
+    resubmit_pending: u8,
     drain_since: Instant,
     /// Kernel-dropped CQEs observed since last flush (unflushed delta).
     cqe_overflow_pending: u64,
@@ -413,7 +417,7 @@ impl Worker {
     fn dispatch(&mut self, addr: SocketAddr, payload: &[u8], is_v4_sock: bool) {
         let ip = addr.ip();
         let now = self.now_unix;
-        match protocol::parse_request(payload, self.config.protocol.max_scrape_torrents) {
+        match protocol::parse_request(payload) {
             ParseResult::Ok(ParsedRequest::Connect { transaction_id }) => {
                 if !self.ip_limiter.allow(ip) {
                     self.local_mut(is_v4_sock).rate_limited += 1;
@@ -646,7 +650,8 @@ impl Worker {
 
     /// Once every recv multishot has reported termination, swap in a freshly
     /// registered provided-buffer ring (kernel head/tail reset) and resubmit
-    /// the recv SQEs. Retried each iteration until it succeeds.
+    /// the recv SQEs. The resubmit is retried each iteration until every
+    /// push lands — a full SQ can never leave a family permanently deaf.
     fn maybe_finish_rebuild(
         &mut self,
         ring: &mut IoUring<io_uring::squeue::Entry, io_uring::cqueue::Entry>,
@@ -654,48 +659,77 @@ impl Worker {
         if !self.recv_draining || self.drain_mask != 0 {
             return;
         }
-        let bgid = self.buf_ring.bgid();
-        let entries = self.buf_ring_entries;
-        // Detach the leaked ring, then register a fresh one under the same
-        // bgid. With all recvs terminated there are no armed references to
-        // bgid, so this is safe; the old allocation is freed via Rc once its
-        // last RecvBuf drains.
-        if let Err(e) = ring.submitter().unregister_buf_ring(bgid) {
-            log::warn!("unregister_buf_ring({bgid}): {e}");
-        }
-        let new_ring = match BufRing::new(bgid, entries, self.rx_buf_len) {
-            Ok(r) => r,
-            Err(e) => {
-                log::error!("RX ring rebuild alloc failed: {e}");
-                return; // stay draining; retried next iteration
+        if self.resubmit_pending == 0 {
+            let bgid = self.buf_ring.bgid();
+            let entries = self.buf_ring_entries;
+            // Detach the leaked ring, then register a fresh one under the
+            // same bgid. With all recvs terminated there are no armed
+            // references to bgid, so this is safe; the old allocation is
+            // freed via Rc once its last RecvBuf drains.
+            if let Err(e) = ring.submitter().unregister_buf_ring(bgid) {
+                log::warn!("unregister_buf_ring({bgid}): {e}");
             }
-        };
-        // Safety: new_ring is owned by this worker and outlives registration.
-        if let Err(e) = unsafe { new_ring.register(&ring.submitter()) } {
-            log::error!("RX ring rebuild register failed: {e}");
-            return;
+            let new_ring = match BufRing::new(bgid, entries, self.rx_buf_len) {
+                Ok(r) => r,
+                Err(e) => {
+                    log::error!("RX ring rebuild alloc failed: {e}");
+                    return; // stay draining; retried next iteration
+                }
+            };
+            // Safety: new_ring is owned by this worker and outlives registration.
+            if let Err(e) = unsafe { new_ring.register(&ring.submitter()) } {
+                log::error!("RX ring rebuild register failed: {e}");
+                return;
+            }
+            self.buf_ring = new_ring;
+            // Queue the recv resubmits; each bit clears only when its SQE
+            // actually lands on the submission queue.
+            self.resubmit_pending = 0;
+            if self.recv_sqe_v4.is_some() {
+                self.resubmit_pending |= 1;
+            }
+            if self.recv_sqe_v6.is_some() {
+                self.resubmit_pending |= 2;
+            }
         }
-        self.buf_ring = new_ring;
-        // Resubmit the recv multishots onto the fresh ring.
         {
             let mut sq = ring.submission();
-            if let Some(e) = &self.recv_sqe_v4 {
-                if unsafe { sq.push(e) }.is_err() {
-                    log::error!("rebuild: SQ full submitting recv v4");
+            if self.resubmit_pending & 1 != 0 {
+                match &self.recv_sqe_v4 {
+                    Some(e) => {
+                        // Safety: single-threaded submission queue.
+                        if unsafe { sq.push(e) }.is_ok() {
+                            self.resubmit_pending &= !1;
+                            self.recv_live_v4 = true;
+                        } else {
+                            log::error!("rebuild: SQ full submitting recv v4");
+                        }
+                    }
+                    None => self.resubmit_pending &= !1,
                 }
             }
-            if let Some(e) = &self.recv_sqe_v6 {
-                if unsafe { sq.push(e) }.is_err() {
-                    log::error!("rebuild: SQ full submitting recv v6");
+            if self.resubmit_pending & 2 != 0 {
+                match &self.recv_sqe_v6 {
+                    Some(e) => {
+                        // Safety: single-threaded submission queue.
+                        if unsafe { sq.push(e) }.is_ok() {
+                            self.resubmit_pending &= !2;
+                            self.recv_live_v6 = true;
+                        } else {
+                            log::error!("rebuild: SQ full submitting recv v6");
+                        }
+                    }
+                    None => self.resubmit_pending &= !2,
                 }
             }
+        }
+        if self.resubmit_pending != 0 {
+            return; // stay draining; resubmit retried next iteration
         }
         if let Err(e) = ring.submitter().submit() {
             log::error!("rebuild submit failed: {e}");
         }
         self.recv_draining = false;
-        self.recv_live_v4 = self.recv_sqe_v4.is_some();
-        self.recv_live_v6 = self.recv_sqe_v6.is_some();
         log::info!("udp worker: RX buffer ring rebuilt after CQ overflow");
     }
 
@@ -1007,6 +1041,7 @@ fn worker_main(
         recv_live_v6: live_v6,
         recv_draining: false,
         drain_mask: 0,
+        resubmit_pending: 0,
         drain_since: Instant::now(),
         cqe_overflow_pending: 0,
         last_cq_overflow: 0,

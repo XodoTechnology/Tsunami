@@ -37,6 +37,7 @@ fn main() -> anyhow::Result<()> {
     let config = Config::load(config_path.as_deref())?;
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(&config.logging.level))
         .init();
+    config.validate();
 
     log::info!("tsunami v{VERSION} starting");
 

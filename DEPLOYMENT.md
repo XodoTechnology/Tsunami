@@ -10,7 +10,7 @@ below is opt-in.
 
 | Feature | Kernel | Privilege | Hardware | Notes |
 |---|---|---|---|---|
-| UDP tracker (io_uring) | ≥ 5.1 | none | any | **default, works everywhere** |
+| UDP tracker (io_uring) | ≥ 5.19 | none | any | **default, works everywhere** |
 | HTTP / WebSocket / stats | any | none | any | plain TCP |
 | Peer snapshot/restore | any | write to `snapshot.path` | any | disk space ≈ 12 B/peer (v4) |
 | Rate limiting | any | none | any | pure userspace |
@@ -65,9 +65,10 @@ see "Bare-metal deployment" below.
 
 ## Kernel requirements
 
-- **io_uring backend (default):** Linux ≥ 5.1 for `recvmsg` multishot +
-  provided buffer rings. Tested on 6.12. If io_uring is unavailable the
-  worker fails at startup — there is no silent fallback, so check the log.
+- **io_uring backend (default):** Linux ≥ 5.19 for multishot `recvmsg` +
+  provided buffer rings (`RecvMulti`, `IORING_REGISTER_PBUF_RING`). Tested on
+  6.12. If io_uring is unavailable the worker fails at startup — there is
+  no silent fallback, so check the log.
 - **Everything else** is plain sockets/threads and works on any kernel.
 
 ## Choosing `network.rx_backend`

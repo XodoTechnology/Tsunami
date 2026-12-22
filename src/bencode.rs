@@ -43,7 +43,11 @@ impl Value {
     /// Parse a single bencode value from the front of `input`.
     /// Returns (value, bytes_consumed).
     pub fn decode(input: &[u8]) -> Result<(Value, usize), DecodeError> {
-        let mut p = Parser { input, pos: 0 };
+        let mut p = Parser {
+            input,
+            pos: 0,
+            depth: 0,
+        };
         let v = p.value()?;
         Ok((v, p.pos))
     }
@@ -63,11 +67,18 @@ pub enum DecodeError {
     Eof,
     Type,
     Overflow,
+    /// Container nesting exceeded MAX_DEPTH (hostile-input guard).
+    Depth,
 }
+
+/// Maximum list/dict nesting the decoder accepts. Each level costs a
+/// recursive call, so this bounds stack use on hostile input.
+const MAX_DEPTH: usize = 100;
 
 struct Parser<'a> {
     input: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -76,6 +87,16 @@ impl<'a> Parser<'a> {
     }
 
     fn value(&mut self) -> Result<Value, DecodeError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(DecodeError::Depth);
+        }
+        self.depth += 1;
+        let r = self.value_dispatch();
+        self.depth -= 1;
+        r
+    }
+
+    fn value_dispatch(&mut self) -> Result<Value, DecodeError> {
         match self.peek().ok_or(DecodeError::Eof)? {
             b'i' => self.integer(),
             b'l' => self.list(),

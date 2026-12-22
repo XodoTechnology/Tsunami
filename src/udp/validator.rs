@@ -165,6 +165,24 @@ fn load_or_create_key(path: &str) -> [u8; 32] {
         if bytes.len() == 32 {
             let mut key = [0u8; 32];
             key.copy_from_slice(&bytes);
+            // The key forges conn_ids — it must not be group/world-readable.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(md) = std::fs::metadata(p) {
+                    let mode = md.permissions().mode() & 0o777;
+                    if mode & 0o077 != 0 {
+                        log::warn!(
+                            "conn key {} is group/world-readable (mode {mode:o}); fixing to 0600",
+                            path
+                        );
+                        let _ = std::fs::set_permissions(
+                            p,
+                            std::fs::Permissions::from_mode(0o600),
+                        );
+                    }
+                }
+            }
             return key;
         }
         log::warn!("conn key {} has wrong size ({}), regenerating", path, bytes.len());
@@ -187,6 +205,13 @@ fn load_or_create_key(path: &str) -> [u8; 32] {
                 if let Err(e) = f.write_all(&key) {
                     log::warn!("conn key write to {} failed: {e}", path);
                 } else {
+                    // .mode(0o600) only applies at creation; tighten an
+                    // existing file that may have had looser permissions.
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+                    }
                     log::info!("conn key persisted to {}", path);
                 }
             }
