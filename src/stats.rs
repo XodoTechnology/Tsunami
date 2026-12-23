@@ -21,6 +21,10 @@ pub struct ProtoStats {
     pub dropped: AtomicU64,      // responses dropped (no send buffer)
     pub rate_limited: AtomicU64, // requests shed by the rate limiter
     pub blocked: AtomicU64,      // requests rejected by abuse filters
+    // Silent-drop visibility: conn_id validation failures and packets that
+    // failed wire parsing (previously invisible — diagnosis required pcap).
+    pub conn_rejected: AtomicU64,
+    pub parse_dropped: AtomicU64,
     // Announce lifecycle events (BEP-15/3 `event` field). Regular announces
     // (event=None) are `announces - (started+completed+stopped)`.
     pub ev_started: AtomicU64,
@@ -51,6 +55,10 @@ impl ProtoStats {
             .fetch_add(other.rate_limited.load(Ordering::Relaxed), Ordering::Relaxed);
         self.blocked
             .fetch_add(other.blocked.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.conn_rejected
+            .fetch_add(other.conn_rejected.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.parse_dropped
+            .fetch_add(other.parse_dropped.load(Ordering::Relaxed), Ordering::Relaxed);
         self.ev_started
             .fetch_add(other.ev_started.load(Ordering::Relaxed), Ordering::Relaxed);
         self.ev_completed
@@ -216,16 +224,22 @@ pub struct RateSample {
     pub udp4_scrapes: u64,
     pub udp4_errors: u64,
     pub udp4_blocked: u64,
+    pub udp4_conn_rejected: u64,
+    pub udp4_parse_dropped: u64,
     pub udp6_announces: u64,
     pub udp6_connects: u64,
     pub udp6_scrapes: u64,
     pub udp6_errors: u64,
     pub udp6_blocked: u64,
+    pub udp6_conn_rejected: u64,
+    pub udp6_parse_dropped: u64,
     pub http_announces: u64,
     pub http_connects: u64,
     pub http_scrapes: u64,
     pub http_errors: u64,
     pub http_blocked: u64,
+    pub http_conn_rejected: u64,
+    pub http_parse_dropped: u64,
     // Swarm gauges (instantaneous).
     pub torrents: u64,
     pub peers: u64,
@@ -284,6 +298,8 @@ pub struct ProtoRate {
     pub scrapes_per_sec: u64,
     pub errors_per_sec: u64,
     pub blocked_per_sec: u64,
+    pub conn_rejected_per_sec: u64,
+    pub parse_dropped_per_sec: u64,
 }
 
 /// Windowed rates over a fixed trailing window, combined + per-protocol.
@@ -346,16 +362,22 @@ impl Stats {
             udp4_scrapes: self.udp_ipv4.scrapes.load(Ordering::Relaxed),
             udp4_errors: self.udp_ipv4.errors.load(Ordering::Relaxed),
             udp4_blocked: self.udp_ipv4.blocked.load(Ordering::Relaxed),
+            udp4_conn_rejected: self.udp_ipv4.conn_rejected.load(Ordering::Relaxed),
+            udp4_parse_dropped: self.udp_ipv4.parse_dropped.load(Ordering::Relaxed),
             udp6_announces: self.udp_ipv6.announces.load(Ordering::Relaxed),
             udp6_connects: self.udp_ipv6.connects.load(Ordering::Relaxed),
             udp6_scrapes: self.udp_ipv6.scrapes.load(Ordering::Relaxed),
             udp6_errors: self.udp_ipv6.errors.load(Ordering::Relaxed),
             udp6_blocked: self.udp_ipv6.blocked.load(Ordering::Relaxed),
+            udp6_conn_rejected: self.udp_ipv6.conn_rejected.load(Ordering::Relaxed),
+            udp6_parse_dropped: self.udp_ipv6.parse_dropped.load(Ordering::Relaxed),
             http_announces: self.http.announces.load(Ordering::Relaxed),
             http_connects: self.http.connects.load(Ordering::Relaxed),
             http_scrapes: self.http.scrapes.load(Ordering::Relaxed),
             http_errors: self.http.errors.load(Ordering::Relaxed),
             http_blocked: self.http.blocked.load(Ordering::Relaxed),
+            http_conn_rejected: self.http.conn_rejected.load(Ordering::Relaxed),
+            http_parse_dropped: self.http.parse_dropped.load(Ordering::Relaxed),
             torrents: gauges.torrents,
             peers: gauges.peers,
             seeders: gauges.seeders,
@@ -428,36 +450,43 @@ impl Stats {
             Some(b) => (b.udp4_bytes_tx, b.udp6_bytes_tx, b.http_bytes_tx),
             None => (0, 0, 0),
         };
-        // Action counters: (announces, connects, scrapes, errors, blocked) per proto.
-        let (u4an, u4cn, u4sn, u4en, u4bn) = match base {
+        // Action counters: (announces, connects, scrapes, errors, blocked,
+        // conn_rejected, parse_dropped) per proto.
+        let (u4an, u4cn, u4sn, u4en, u4bn, u4cr, u4pd) = match base {
             Some(b) => (
                 b.udp4_announces,
                 b.udp4_connects,
                 b.udp4_scrapes,
                 b.udp4_errors,
                 b.udp4_blocked,
+                b.udp4_conn_rejected,
+                b.udp4_parse_dropped,
             ),
-            None => (0, 0, 0, 0, 0),
+            None => (0, 0, 0, 0, 0, 0, 0),
         };
-        let (u6an, u6cn, u6sn, u6en, u6bn) = match base {
+        let (u6an, u6cn, u6sn, u6en, u6bn, u6cr, u6pd) = match base {
             Some(b) => (
                 b.udp6_announces,
                 b.udp6_connects,
                 b.udp6_scrapes,
                 b.udp6_errors,
                 b.udp6_blocked,
+                b.udp6_conn_rejected,
+                b.udp6_parse_dropped,
             ),
-            None => (0, 0, 0, 0, 0),
+            None => (0, 0, 0, 0, 0, 0, 0),
         };
-        let (han, hcn, hsn, hen, hbn) = match base {
+        let (han, hcn, hsn, hen, hbn, hcr, hpd) = match base {
             Some(b) => (
                 b.http_announces,
                 b.http_connects,
                 b.http_scrapes,
                 b.http_errors,
                 b.http_blocked,
+                b.http_conn_rejected,
+                b.http_parse_dropped,
             ),
-            None => (0, 0, 0, 0, 0),
+            None => (0, 0, 0, 0, 0, 0, 0),
         };
 
         Rates {
@@ -473,6 +502,14 @@ impl Stats {
                 scrapes_per_sec: per(self.udp_ipv4.scrapes.load(Ordering::Relaxed), u4sn),
                 errors_per_sec: per(self.udp_ipv4.errors.load(Ordering::Relaxed), u4en),
                 blocked_per_sec: per(self.udp_ipv4.blocked.load(Ordering::Relaxed), u4bn),
+                conn_rejected_per_sec: per(
+                    self.udp_ipv4.conn_rejected.load(Ordering::Relaxed),
+                    u4cr,
+                ),
+                parse_dropped_per_sec: per(
+                    self.udp_ipv4.parse_dropped.load(Ordering::Relaxed),
+                    u4pd,
+                ),
             },
             udp6: ProtoRate {
                 requests_per_sec: per(self.udp_ipv6.requests.load(Ordering::Relaxed), u6r),
@@ -483,6 +520,14 @@ impl Stats {
                 scrapes_per_sec: per(self.udp_ipv6.scrapes.load(Ordering::Relaxed), u6sn),
                 errors_per_sec: per(self.udp_ipv6.errors.load(Ordering::Relaxed), u6en),
                 blocked_per_sec: per(self.udp_ipv6.blocked.load(Ordering::Relaxed), u6bn),
+                conn_rejected_per_sec: per(
+                    self.udp_ipv6.conn_rejected.load(Ordering::Relaxed),
+                    u6cr,
+                ),
+                parse_dropped_per_sec: per(
+                    self.udp_ipv6.parse_dropped.load(Ordering::Relaxed),
+                    u6pd,
+                ),
             },
             http: ProtoRate {
                 requests_per_sec: per(self.http.requests.load(Ordering::Relaxed), hr),
@@ -493,6 +538,14 @@ impl Stats {
                 scrapes_per_sec: per(self.http.scrapes.load(Ordering::Relaxed), hsn),
                 errors_per_sec: per(self.http.errors.load(Ordering::Relaxed), hen),
                 blocked_per_sec: per(self.http.blocked.load(Ordering::Relaxed), hbn),
+                conn_rejected_per_sec: per(
+                    self.http.conn_rejected.load(Ordering::Relaxed),
+                    hcr,
+                ),
+                parse_dropped_per_sec: per(
+                    self.http.parse_dropped.load(Ordering::Relaxed),
+                    hpd,
+                ),
             },
             peers_added_per_sec: per(self.peers_added.load(Ordering::Relaxed), b_padd),
             peers_removed_per_sec: per(self.peers_removed.load(Ordering::Relaxed), b_prem),
@@ -647,6 +700,8 @@ impl Stats {
             put!(&format!("rates.{name}.scrapes_per_sec"), r.scrapes_per_sec);
             put!(&format!("rates.{name}.errors_per_sec"), r.errors_per_sec);
             put!(&format!("rates.{name}.blocked_per_sec"), r.blocked_per_sec);
+            put!(&format!("rates.{name}.conn_rejected_per_sec"), r.conn_rejected_per_sec);
+            put!(&format!("rates.{name}.parse_dropped_per_sec"), r.parse_dropped_per_sec);
         }
         // Per-protocol cumulative counters.
         for (name, p) in [
@@ -654,13 +709,15 @@ impl Stats {
             ("udp.ipv6", &self.udp_ipv6),
             ("http", &self.http),
         ] {
-            let fields: [(&str, u64); 13] = [
+            let fields: [(&str, u64); 15] = [
                 ("requests", p.requests.load(Ordering::Relaxed)),
                 ("connects", p.connects.load(Ordering::Relaxed)),
                 ("announces", p.announces.load(Ordering::Relaxed)),
                 ("scrapes", p.scrapes.load(Ordering::Relaxed)),
                 ("errors", p.errors.load(Ordering::Relaxed)),
                 ("blocked", p.blocked.load(Ordering::Relaxed)),
+                ("conn_rejected", p.conn_rejected.load(Ordering::Relaxed)),
+                ("parse_dropped", p.parse_dropped.load(Ordering::Relaxed)),
                 ("bytes_rx", p.bytes_rx.load(Ordering::Relaxed)),
                 ("bytes_tx", p.bytes_tx.load(Ordering::Relaxed)),
                 ("dropped", p.dropped.load(Ordering::Relaxed)),
@@ -845,6 +902,8 @@ impl Stats {
                 ("connects_per_second", r.connects_per_sec),
                 ("scrapes_per_second", r.scrapes_per_sec),
                 ("errors_per_second", r.errors_per_sec),
+                ("conn_rejected_per_second", r.conn_rejected_per_sec),
+                ("parse_dropped_per_second", r.parse_dropped_per_sec),
             ] {
                 s.push_str(&format!(
                     "# HELP tsunami_{name}_{mname} {mname}\n# TYPE tsunami_{name}_{mname} gauge\ntsunami_{name}_{mname} {v}\n"
@@ -912,6 +971,8 @@ fn proto_rate_json(r: &ProtoRate) -> serde_json::Value {
         "scrapes_per_sec": r.scrapes_per_sec,
         "errors_per_sec": r.errors_per_sec,
         "blocked_per_sec": r.blocked_per_sec,
+        "conn_rejected_per_sec": r.conn_rejected_per_sec,
+        "parse_dropped_per_sec": r.parse_dropped_per_sec,
     })
 }
 
@@ -923,6 +984,8 @@ fn proto_json(p: &ProtoStats) -> serde_json::Value {
         "scrapes": p.scrapes.load(Ordering::Relaxed),
         "errors": p.errors.load(Ordering::Relaxed),
         "blocked": p.blocked.load(Ordering::Relaxed),
+        "conn_rejected": p.conn_rejected.load(Ordering::Relaxed),
+        "parse_dropped": p.parse_dropped.load(Ordering::Relaxed),
         "bytes_rx": p.bytes_rx.load(Ordering::Relaxed),
         "bytes_tx": p.bytes_tx.load(Ordering::Relaxed),
         "dropped": p.dropped.load(Ordering::Relaxed),
@@ -953,6 +1016,8 @@ fn proto_prom(s: &mut String, proto: &str, ipver: &str, p: &ProtoStats) {
     m!("scrapes_total", "Scrape requests", p.scrapes.load(Ordering::Relaxed), "counter");
     m!("errors_total", "Errors", p.errors.load(Ordering::Relaxed), "counter");
     m!("blocked_total", "Requests blocked by abuse filters", p.blocked.load(Ordering::Relaxed), "counter");
+    m!("conn_rejected_total", "Requests rejected by conn_id validation", p.conn_rejected.load(Ordering::Relaxed), "counter");
+    m!("parse_dropped_total", "Requests dropped by wire parsing", p.parse_dropped.load(Ordering::Relaxed), "counter");
     m!("dropped_total", "Dropped responses", p.dropped.load(Ordering::Relaxed), "counter");
     m!("rate_limited_total", "Requests shed by rate limiter", p.rate_limited.load(Ordering::Relaxed), "counter");
     m!("ev_started_total", "Announce started events", p.ev_started.load(Ordering::Relaxed), "counter");

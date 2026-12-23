@@ -57,6 +57,8 @@ struct LocalStats {
     dropped: u64,
     rate_limited: u64,
     blocked: u64,
+    conn_rejected: u64,
+    parse_dropped: u64,
     peers_added: u64,
     peers_removed: u64,
     ev_started: u64,
@@ -77,6 +79,10 @@ impl LocalStats {
         g.rate_limited
             .fetch_add(self.rate_limited, Ordering::Relaxed);
         g.blocked.fetch_add(self.blocked, Ordering::Relaxed);
+        g.conn_rejected
+            .fetch_add(self.conn_rejected, Ordering::Relaxed);
+        g.parse_dropped
+            .fetch_add(self.parse_dropped, Ordering::Relaxed);
         stats
             .peers_added
             .fetch_add(self.peers_added, Ordering::Relaxed);
@@ -388,9 +394,13 @@ impl Worker {
         }
         let buf = match unsafe { self.buf_ring.get_buf(res as u32, cqe.flags()) } {
             Ok(Some(b)) => b,
-            Ok(None) => return,
+            Ok(None) => {
+                self.local_mut(is_v4_sock).parse_dropped += 1;
+                return;
+            }
             Err(e) => {
                 log::error!("get_buf: {e}");
+                self.local_mut(is_v4_sock).parse_dropped += 1;
                 return;
             }
         };
@@ -402,6 +412,9 @@ impl Worker {
         };
 
         let Some((addr, payload)) = helper.parse(buf.as_slice()) else {
+            // Recvmsg layout anomaly (truncated flags, bad offsets): the
+            // datagram is gone, so make the drop visible.
+            self.local_mut(is_v4_sock).parse_dropped += 1;
             return;
         };
 
@@ -439,6 +452,7 @@ impl Worker {
                     return;
                 }
                 if !self.validator.valid_at(ip, req.connection_id, now) {
+                    self.local_mut(is_v4_sock).conn_rejected += 1;
                     return;
                 }
                 if req.port == 0 {
@@ -543,6 +557,7 @@ impl Worker {
                 hashes,
             }) => {
                 if !self.validator.valid_at(ip, connection_id, now) {
+                    self.local_mut(is_v4_sock).conn_rejected += 1;
                     return;
                 }
                 if !self.rl.allow_scrape() {
@@ -576,9 +591,13 @@ impl Worker {
                     self.emit_simple(addr, is_v4_sock, move |b| {
                         protocol::write_error_response(b, transaction_id, message)
                     });
+                } else {
+                    self.local_mut(is_v4_sock).conn_rejected += 1;
                 }
             }
-            ParseResult::Err(ParseFailure::Drop) => {}
+            ParseResult::Err(ParseFailure::Drop) => {
+                self.local_mut(is_v4_sock).parse_dropped += 1;
+            }
         }
     }
 

@@ -303,6 +303,7 @@ pub(crate) fn dispatch(
                 return Some(err_resp(req.transaction_id, "invalid peer_id"));
             }
             if !validator.valid(ip, req.connection_id) {
+                stats.http.conn_rejected.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
             // Same rule as UDP: port 0 is a protocol error. (The TCP
@@ -387,6 +388,7 @@ pub(crate) fn dispatch(
             hashes,
         }) => {
             if !validator.valid(ip, connection_id) {
+                stats.http.conn_rejected.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
             stats.http.scrapes.fetch_add(1, Ordering::Relaxed);
@@ -407,12 +409,16 @@ pub(crate) fn dispatch(
             message,
         }) => {
             if !validator.valid(ip, connection_id) {
+                stats.http.conn_rejected.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
             stats.http.errors.fetch_add(1, Ordering::Relaxed);
             err_resp(transaction_id, message)
         }
-        ParseResult::Err(ParseFailure::Drop) => return None,
+        ParseResult::Err(ParseFailure::Drop) => {
+            stats.http.parse_dropped.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
     };
     stats.http.bytes_tx.fetch_add(out.len() as u64, Ordering::Relaxed);
     Some(out)

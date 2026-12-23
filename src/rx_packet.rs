@@ -726,6 +726,7 @@ pub fn process_packet(
                 local.blocked.fetch_add(1, Ordering::Relaxed);
                 return;
             } else if !validator.valid(ip, req.connection_id) {
+                local.conn_rejected.fetch_add(1, Ordering::Relaxed);
                 return;
             } else {
             let info_hash: InfoHash = req.info_hash;
@@ -801,6 +802,7 @@ pub fn process_packet(
         }
         ParseResult::Ok(ParsedRequest::Scrape { connection_id, transaction_id, hashes }) => {
             if !validator.valid(ip, connection_id) {
+                local.conn_rejected.fetch_add(1, Ordering::Relaxed);
                 return;
             }
             if !rl.allow_scrape() {
@@ -816,12 +818,16 @@ pub fn process_packet(
         }
         ParseResult::Err(ParseFailure::Sendable { connection_id, transaction_id, message }) => {
             if !validator.valid(ip, connection_id) {
+                local.conn_rejected.fetch_add(1, Ordering::Relaxed);
                 return;
             }
             local.errors.fetch_add(1, Ordering::Relaxed);
             protocol::write_error_response(out, transaction_id, message)
         }
-        ParseResult::Err(ParseFailure::Drop) => return,
+        ParseResult::Err(ParseFailure::Drop) => {
+            local.parse_dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
     };
 
     local.bytes_tx.fetch_add(resp_len as u64 + hdr_len, Ordering::Relaxed);
