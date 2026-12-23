@@ -453,6 +453,13 @@ impl Worker {
                 }
                 if !self.validator.valid_at(ip, req.connection_id, now) {
                     self.local_mut(is_v4_sock).conn_rejected += 1;
+                    // Error reply (not silent drop) so the client re-handshakes
+                    // now instead of timing out — the response is smaller than
+                    // the request, so this can't amplify.
+                    let txid = req.transaction_id;
+                    self.emit_simple(addr, is_v4_sock, move |b| {
+                        protocol::write_error_response(b, txid, "invalid connection ID")
+                    });
                     return;
                 }
                 if req.port == 0 {
@@ -558,6 +565,9 @@ impl Worker {
             }) => {
                 if !self.validator.valid_at(ip, connection_id, now) {
                     self.local_mut(is_v4_sock).conn_rejected += 1;
+                    self.emit_simple(addr, is_v4_sock, move |b| {
+                        protocol::write_error_response(b, transaction_id, "invalid connection ID")
+                    });
                     return;
                 }
                 if !self.rl.allow_scrape() {
@@ -593,6 +603,9 @@ impl Worker {
                     });
                 } else {
                     self.local_mut(is_v4_sock).conn_rejected += 1;
+                    self.emit_simple(addr, is_v4_sock, move |b| {
+                        protocol::write_error_response(b, transaction_id, "invalid connection ID")
+                    });
                 }
             }
             ParseResult::Err(ParseFailure::Drop) => {

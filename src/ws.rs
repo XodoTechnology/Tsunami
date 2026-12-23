@@ -304,7 +304,7 @@ pub(crate) fn dispatch(
             }
             if !validator.valid(ip, req.connection_id) {
                 stats.http.conn_rejected.fetch_add(1, Ordering::Relaxed);
-                return None;
+                return Some(err_resp(req.transaction_id, "invalid connection ID"));
             }
             // Same rule as UDP: port 0 is a protocol error. (The TCP
             // source port is ephemeral and would publish a dead endpoint.)
@@ -389,7 +389,7 @@ pub(crate) fn dispatch(
         }) => {
             if !validator.valid(ip, connection_id) {
                 stats.http.conn_rejected.fetch_add(1, Ordering::Relaxed);
-                return None;
+                return Some(err_resp(transaction_id, "invalid connection ID"));
             }
             stats.http.scrapes.fetch_add(1, Ordering::Relaxed);
             let count = hashes.len().min(config.protocol.max_scrape_torrents);
@@ -410,7 +410,7 @@ pub(crate) fn dispatch(
         }) => {
             if !validator.valid(ip, connection_id) {
                 stats.http.conn_rejected.fetch_add(1, Ordering::Relaxed);
-                return None;
+                return Some(err_resp(transaction_id, "invalid connection ID"));
             }
             stats.http.errors.fetch_add(1, Ordering::Relaxed);
             err_resp(transaction_id, message)

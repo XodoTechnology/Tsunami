@@ -727,7 +727,9 @@ pub fn process_packet(
                 return;
             } else if !validator.valid(ip, req.connection_id) {
                 local.conn_rejected.fetch_add(1, Ordering::Relaxed);
-                return;
+                // Error reply so the client re-handshakes immediately; the
+                // response is smaller than the request (no amplification).
+                protocol::write_error_response(out, req.transaction_id, "invalid connection ID")
             } else {
             let info_hash: InfoHash = req.info_hash;
             if req.port == 0 {
@@ -803,8 +805,8 @@ pub fn process_packet(
         ParseResult::Ok(ParsedRequest::Scrape { connection_id, transaction_id, hashes }) => {
             if !validator.valid(ip, connection_id) {
                 local.conn_rejected.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
+                protocol::write_error_response(out, transaction_id, "invalid connection ID")
+            } else {
             if !rl.allow_scrape() {
                 local.rate_limited.fetch_add(1, Ordering::Relaxed);
                 return;
@@ -815,14 +817,16 @@ pub fn process_packet(
             scrape_scratch.clear();
             scrape_scratch.extend(s.iter().map(|&(a, _c, l, _d)| (a as i32, 0, l as i32)));
             protocol::write_scrape_response(out, transaction_id, scrape_scratch)
+            }
         }
         ParseResult::Err(ParseFailure::Sendable { connection_id, transaction_id, message }) => {
             if !validator.valid(ip, connection_id) {
                 local.conn_rejected.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
+                protocol::write_error_response(out, transaction_id, "invalid connection ID")
+            } else {
             local.errors.fetch_add(1, Ordering::Relaxed);
             protocol::write_error_response(out, transaction_id, message)
+            }
         }
         ParseResult::Err(ParseFailure::Drop) => {
             local.parse_dropped.fetch_add(1, Ordering::Relaxed);
